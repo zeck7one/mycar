@@ -335,75 +335,67 @@ def logout():
 
 # ─── PÁGINAS PRINCIPAIS ─────────────────────────────────────────
 
+from concurrent.futures import ThreadPoolExecutor
+_pool = ThreadPoolExecutor(max_workers=6)  # coloque no topo, junto dos imports
+
 @app.route('/')
 @login_required
 def index():
     usuario_id = session['usuario_id']
-
     tipo_filtro = request.args.get('tipo', '')
     ordem = request.args.get('ordem', 'data_desc')
 
-    query = supabase.table('registros').select('*').eq('usuario_id', usuario_id)
+    def buscar_registros():
+        return supabase.table('registros').select('*') \
+            .eq('usuario_id', usuario_id).order('data', desc=True).execute().data or []
 
-    if tipo_filtro:
-        query = query.eq('tipo', tipo_filtro)
+    def buscar_nome_carro():
+        r = supabase.table('usuarios').select('nome_carro').eq('id', usuario_id).execute().data
+        return r[0]['nome_carro'] if r else ''
 
-    if ordem == 'data_asc':
-        query = query.order('data', desc=False)
-    elif ordem == 'valor_desc':
-        query = query.order('valor', desc=True)
-    elif ordem == 'valor_asc':
-        query = query.order('valor', desc=False)
-    else:
-        query = query.order('data', desc=True)
+    def buscar_mensagens():
+        try:
+            r = supabase.table('mensagens').select('id, texto, criada_em', count='exact') \
+                .eq('destinatario_id', usuario_id).eq('lida', False) \
+                .order('criada_em', desc=True).limit(3).execute()
+            dados = r.data or []
+            return dados, (r.count if r.count is not None else len(dados))
+        except Exception:
+            app.logger.exception('Falha ao buscar mensagens não lidas')
+            return [], 0
 
-    registros = query.execute().data
+    # dispara tudo ao mesmo tempo
+    f_reg = _pool.submit(buscar_registros)
+    f_car = _pool.submit(buscar_nome_carro)
+    f_msg = _pool.submit(buscar_mensagens)
+    f_men = _pool.submit(mencoes_nao_vistas, usuario_id)
+    f_lem = _pool.submit(lembretes_lista_pendentes, usuario_id)
+    admin = eh_admin()  # usa session, então fica na thread principal
 
-    # totais por tipo
-    # O SDK não tem "GROUP BY" embutido de forma simples, então
-    # buscamos todos os registros do usuário e somamos em Python.
-    todos = supabase.table('registros').select('tipo, valor').eq('usuario_id', usuario_id).execute().data
+    # 1 query só: totais, último KM e lista filtrada saem dela
+    todos = f_reg.result()
     totais = {}
-    for row in todos:
-        totais[row['tipo']] = totais.get(row['tipo'], 0) + row['valor']
+    for r in todos:
+        totais[r['tipo']] = totais.get(r['tipo'], 0) + r['valor']
+    total_geral = sum(totais.values())
+    ultimo_km = next((r['km'] for r in todos if r.get('km') is not None), None)
 
-    total_geral = sum(totais.values()) if totais else 0
+    registros = [r for r in todos if not tipo_filtro or r['tipo'] == tipo_filtro]
+    if ordem == 'data_asc':
+        registros.sort(key=lambda r: r['data'])
+    elif ordem == 'valor_desc':
+        registros.sort(key=lambda r: r['valor'], reverse=True)
+    elif ordem == 'valor_asc':
+        registros.sort(key=lambda r: r['valor'])
 
-    # último KM
-    ultimo = supabase.table('registros') \
-        .select('km') \
-        .eq('usuario_id', usuario_id) \
-        .not_.is_('km', 'null') \
-        .order('data', desc=True) \
-        .limit(1) \
-        .execute().data
-    ultimo_km = ultimo[0]['km'] if ultimo else None
-
-    # Nome do carro
-    usuario = supabase.table('usuarios').select('nome_carro').eq('id', usuario_id).execute().data
-    nome_carro = usuario[0]['nome_carro'] if usuario else ''
-
-    # Mensagens não lidas do administrador (se a tabela ainda não existir, ignora)
-    mensagens_novas, total_nao_lidas = [], 0
-    try:
-        r = supabase.table('mensagens') \
-            .select('id, texto, criada_em', count='exact') \
-            .eq('destinatario_id', usuario_id) \
-            .eq('lida', False) \
-            .order('criada_em', desc=True) \
-            .limit(3) \
-            .execute()
-        mensagens_novas = r.data or []
-        total_nao_lidas = r.count if r.count is not None else len(mensagens_novas)
-    except Exception:
-        app.logger.exception('Falha ao buscar mensagens não lidas')
+    mensagens_novas, total_nao_lidas = f_msg.result()
 
     return render_template('index.html',
         mensagens_novas=mensagens_novas,
         total_nao_lidas=total_nao_lidas,
-        eh_admin=eh_admin(),
-        mencoes_novas=mencoes_nao_vistas(usuario_id),
-        lembretes_lista=lembretes_lista_pendentes(usuario_id),
+        eh_admin=admin,
+        mencoes_novas=f_men.result(),
+        lembretes_lista=f_lem.result(),
         registros=registros,
         totais=totais,
         total_geral=total_geral,
@@ -411,11 +403,8 @@ def index():
         ordem=ordem,
         ultimo_km=ultimo_km,
         nome_usuario=session['nome'],
-        nome_carro=nome_carro,
-        logado=True  # <-- ADICIONADO: o template index.html usa {% if logado %}
-                      # para decidir se mostra os botões de Adicionar/Editar/Configurar.
-                      # Como essa rota só é acessada se o usuário já passou pelo
-                      # @login_required, aqui SEMPRE é True.
+        nome_carro=f_car.result(),
+        logado=True,
     )
 
 
@@ -511,19 +500,16 @@ def editar(id):
     hoje = datetime.today().strftime('%Y-%m-%d')
     return render_template('form.html', registro=registro, hoje=hoje)
 
-
 @app.route('/excluir/<int:id>')
 @login_required
 def excluir(id):
     usuario_id = session['usuario_id']
 
-    # Verifica se o registro pertence ao usuário
-    resultado = supabase.table('registros').select('id').eq('id', id).eq('usuario_id', usuario_id).execute()
+    resultado = supabase.table('registros').delete() \
+        .eq('id', id).eq('usuario_id', usuario_id).execute()
     if not resultado.data:
         flash('Registro não encontrado!', 'erro')
         return redirect(url_for('index'))
-
-    supabase.table('registros').delete().eq('id', id).execute()
 
     flash('Registro excluído.', 'sucesso')
     return redirect(url_for('index'))
